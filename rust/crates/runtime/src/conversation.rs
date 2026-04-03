@@ -34,6 +34,7 @@ pub enum AssistantEvent {
     },
     Usage(TokenUsage),
     PromptCache(PromptCacheEvent),
+    ModelSelected(String),
     MessageStop,
 }
 
@@ -187,6 +188,19 @@ where
     #[must_use]
     pub fn with_auto_compaction_input_tokens_threshold(mut self, threshold: u32) -> Self {
         self.auto_compaction_input_tokens_threshold = threshold;
+        self
+    }
+
+    /// Inject relevant context retrieved from previous sessions into
+    /// the system prompt. Each string is a retrieved context snippet.
+    #[must_use]
+    pub fn with_intelligence_context(mut self, contexts: Vec<String>) -> Self {
+        if !contexts.is_empty() {
+            self.system_prompt.push(format!(
+                "## Relevant Context from Previous Sessions\n\n{}",
+                contexts.join("\n---\n")
+            ));
+        }
         self
     }
 
@@ -679,6 +693,9 @@ fn build_assistant_message(
             }
             AssistantEvent::Usage(value) => usage = Some(value),
             AssistantEvent::PromptCache(event) => prompt_cache_events.push(event),
+            AssistantEvent::ModelSelected(_) => {
+                // Informational event — no action needed during message assembly
+            }
             AssistantEvent::MessageStop => {
                 finished = true;
             }

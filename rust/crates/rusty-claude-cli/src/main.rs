@@ -46,7 +46,7 @@ use runtime::{
     ConversationRuntime, MessageRole, OAuthAuthorizationRequest, OAuthConfig,
     OAuthTokenExchangeRequest, PermissionMode, PermissionPolicy, ProjectContext, PromptCacheEvent,
     ResolvedPermissionMode, RuntimeError, Session, TokenUsage, ToolError, ToolExecutor,
-    UsageTracker,
+    UsageTracker, format_usd,
 };
 use serde_json::json;
 use tools::GlobalToolRegistry;
@@ -1385,6 +1385,10 @@ fn run_resume_command(
                 ))),
             })
         }
+        SlashCommand::Router | SlashCommand::Intelligence => Ok(ResumeCommandOutcome {
+            session: session.clone(),
+            message: Some("Use this command in an active REPL session.".to_string()),
+        }),
         SlashCommand::Cost => {
             let usage = UsageTracker::from_session(session).cumulative_usage();
             Ok(ResumeCommandOutcome {
@@ -1589,21 +1593,49 @@ struct RuntimePluginState {
     plugin_registry: PluginRegistry,
 }
 
+/// API client that can either be a direct Anthropic client or a routed multi-model client.
+enum CliApiClient {
+    Direct(AnthropicRuntimeClient),
+    Routed(runtime::ModelRouter<AnthropicRuntimeClient>),
+}
+
+impl ApiClient for CliApiClient {
+    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        match self {
+            Self::Direct(client) => client.stream(request),
+            Self::Routed(router) => {
+                let events = router.stream(request)?;
+                // Print model indicator if a ModelSelected event is present
+                for event in &events {
+                    if let AssistantEvent::ModelSelected(model) = event {
+                        eprint!("\x1b[2m[{model}]\x1b[0m ");
+                        break;
+                    }
+                }
+                Ok(events)
+            }
+        }
+    }
+}
+
 struct BuiltRuntime {
-    runtime: Option<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>>,
+    runtime: Option<ConversationRuntime<CliApiClient, CliToolExecutor>>,
     plugin_registry: PluginRegistry,
     plugins_active: bool,
+    router_active: bool,
 }
 
 impl BuiltRuntime {
     fn new(
-        runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
+        runtime: ConversationRuntime<CliApiClient, CliToolExecutor>,
         plugin_registry: PluginRegistry,
+        router_active: bool,
     ) -> Self {
         Self {
             runtime: Some(runtime),
             plugin_registry,
             plugins_active: true,
+            router_active,
         }
     }
 
@@ -1626,7 +1658,7 @@ impl BuiltRuntime {
 }
 
 impl Deref for BuiltRuntime {
-    type Target = ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>;
+    type Target = ConversationRuntime<CliApiClient, CliToolExecutor>;
 
     fn deref(&self) -> &Self::Target {
         self.runtime
@@ -1951,6 +1983,14 @@ impl LiveCli {
                 Self::print_sandbox_status();
                 false
             }
+            SlashCommand::Router => {
+                self.print_router_status();
+                false
+            }
+            SlashCommand::Intelligence => {
+                self.print_intelligence_status();
+                false
+            }
             SlashCommand::Compact => {
                 self.compact()?;
                 false
@@ -2063,6 +2103,8 @@ impl LiveCli {
 
     fn persist_session(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.runtime.session().save_to_path(&self.session.path)?;
+        // Index this session for future intelligence retrieval
+        index_completed_session(self.runtime.session());
         Ok(())
     }
 
@@ -2096,6 +2138,90 @@ impl LiveCli {
             "{}",
             format_sandbox_report(&resolve_sandbox_status(runtime_config.sandbox(), &cwd))
         );
+    }
+
+    fn print_router_status(&self) {
+        if !self.runtime.router_active {
+            println!("  Router: \x1b[2mnot configured\x1b[0m");
+            println!("  Add a \"router\" section to settings.json to enable model routing.");
+            return;
+        }
+        let cwd = env::current_dir().unwrap_or_default();
+        let loader = ConfigLoader::default_for(&cwd);
+        let config = loader
+            .load()
+            .unwrap_or_else(|_| runtime::RuntimeConfig::empty());
+        println!("  \x1b[1mRouter Status\x1b[0m");
+        if let Some(router_cfg) = config.router() {
+            println!("  Default model:  {}", router_cfg.default_model);
+            println!(
+                "  Simple model:   {}",
+                router_cfg.simple_model.as_deref().unwrap_or("-")
+            );
+            println!(
+                "  Complex model:  {}",
+                router_cfg.complex_model.as_deref().unwrap_or("-")
+            );
+            println!(
+                "  Cost ceiling:   {}",
+                router_cfg.cost_ceiling_cents.map_or_else(
+                    || "none".to_string(),
+                    |c| format!("${:.2}", c as f64 / 100.0)
+                )
+            );
+        }
+        let per_model = self.runtime.usage().per_model_usage();
+        if per_model.is_empty() {
+            println!("  Per-model usage: no requests yet");
+        } else {
+            println!("  Per-model usage:");
+            for (model, usage) in per_model {
+                let lines = usage.summary_lines_for_model("    ", Some(model));
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+        }
+        println!(
+            "  Cumulative cost: ${}",
+            runtime::format_usd(self.runtime.usage().cumulative_cost_usd())
+        );
+    }
+
+    fn print_intelligence_status(&self) {
+        let cwd = env::current_dir().unwrap_or_default();
+        let loader = ConfigLoader::default_for(&cwd);
+        let config = loader
+            .load()
+            .unwrap_or_else(|_| runtime::RuntimeConfig::empty());
+        match config.intelligence() {
+            Some(intel_cfg) if intel_cfg.enabled => {
+                let index_dir = intel_cfg
+                    .index_dir
+                    .clone()
+                    .unwrap_or_else(intelligence_index_dir);
+                let index = intelligence::VectorIndex::load(&index_dir.join("vector_index.json"))
+                    .unwrap_or_default();
+                println!("  \x1b[1mSession Intelligence\x1b[0m");
+                println!("  Enabled:              true");
+                println!("  Index directory:       {}", index_dir.display());
+                println!("  Indexed entries:       {}", index.len());
+                println!(
+                    "  Max contexts:         {}",
+                    intel_cfg.max_retrieved_contexts
+                );
+                println!(
+                    "  Relevance threshold:  {}%",
+                    intel_cfg.relevance_threshold_pct
+                );
+            }
+            _ => {
+                println!("  Intelligence: \x1b[2mnot configured\x1b[0m");
+                println!(
+                    "  Add an \"intelligence\" section to settings.json to enable session memory."
+                );
+            }
+        }
     }
 
     fn set_model(&mut self, model: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -3535,6 +3661,122 @@ fn build_system_prompt() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     )?)
 }
 
+fn intelligence_index_dir() -> PathBuf {
+    runtime::default_config_home().join("intelligence")
+}
+
+fn load_intelligence_contexts(
+    config: &runtime::IntelligenceConfig,
+    session: &Session,
+) -> Vec<String> {
+    let index_dir = config
+        .index_dir
+        .clone()
+        .unwrap_or_else(intelligence_index_dir);
+    let threshold = config.relevance_threshold_pct as f32 / 100.0;
+    let retriever = intelligence::SessionRetriever::new(
+        intelligence::SimpleHashEmbedding::default(),
+        &index_dir,
+        threshold,
+    );
+
+    // Use the first user message as the query, if any
+    let query = session
+        .messages
+        .iter()
+        .find(|m| m.role == MessageRole::User)
+        .and_then(|m| {
+            m.blocks.iter().find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+        });
+
+    match query {
+        Some(q) => retriever
+            .retrieve(q, config.max_retrieved_contexts)
+            .into_iter()
+            .map(|ctx| {
+                format!(
+                    "[session {} chunk {} score {:.2}] {}",
+                    ctx.session_id, ctx.chunk_index, ctx.score, ctx.text_preview
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn index_completed_session(session: &Session) {
+    let cwd = env::current_dir().ok();
+    let loader = cwd
+        .as_deref()
+        .map(runtime::ConfigLoader::default_for);
+    let config = loader.and_then(|l| l.load().ok());
+    let intel_config = config
+        .as_ref()
+        .and_then(|c| c.intelligence())
+        .filter(|i| i.enabled);
+
+    let Some(intel_cfg) = intel_config else {
+        return;
+    };
+
+    let index_dir = intel_cfg
+        .index_dir
+        .clone()
+        .unwrap_or_else(intelligence_index_dir);
+    let threshold = intel_cfg.relevance_threshold_pct as f32 / 100.0;
+    let mut retriever = intelligence::SessionRetriever::new(
+        intelligence::SimpleHashEmbedding::default(),
+        &index_dir,
+        threshold,
+    );
+
+    // Chunk the session into user-assistant exchange pairs
+    let mut chunks: Vec<(String, String)> = Vec::new();
+    let mut current_user: Option<String> = None;
+    for msg in &session.messages {
+        match msg.role {
+            MessageRole::User => {
+                let text = msg
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    current_user = Some(text);
+                }
+            }
+            MessageRole::Assistant => {
+                if let Some(user_text) = current_user.take() {
+                    let assistant_text = msg
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !assistant_text.is_empty() {
+                        chunks.push((user_text, assistant_text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !chunks.is_empty() {
+        let _ = retriever.index_session(&session.session_id, &chunks);
+    }
+}
+
 fn build_runtime_plugin_state() -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let cwd = env::current_dir()?;
     let loader = ConfigLoader::default_for(&cwd);
@@ -3985,9 +4227,79 @@ fn build_runtime_with_plugin_state(
     plugin_registry.initialize()?;
     let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
         .map_err(std::io::Error::other)?;
-    let mut runtime = ConversationRuntime::new_with_features(
-        session,
-        AnthropicRuntimeClient::new(
+
+    // Build the API client — optionally wrapped in a model router
+    let router_config = feature_config.router().cloned();
+    let router_active = router_config.is_some();
+    let api_client: CliApiClient = if let Some(ref router_cfg) = router_config {
+        let default_model = api::resolve_model_alias(&router_cfg.default_model);
+        let default_client = AnthropicRuntimeClient::new(
+            session_id,
+            default_model.clone(),
+            enable_tools,
+            emit_output,
+            allowed_tools.clone(),
+            tool_registry.clone(),
+            progress_reporter.clone(),
+        )?;
+
+        let simple = router_cfg
+            .simple_model
+            .as_ref()
+            .map(|m| {
+                let resolved = api::resolve_model_alias(m);
+                AnthropicRuntimeClient::new(
+                    session_id,
+                    resolved.clone(),
+                    enable_tools,
+                    emit_output,
+                    allowed_tools.clone(),
+                    tool_registry.clone(),
+                    progress_reporter.clone(),
+                )
+                .map(|client| (resolved, client))
+            })
+            .transpose()?;
+
+        let complex = router_cfg
+            .complex_model
+            .as_ref()
+            .map(|m| {
+                let resolved = api::resolve_model_alias(m);
+                AnthropicRuntimeClient::new(
+                    session_id,
+                    resolved.clone(),
+                    enable_tools,
+                    emit_output,
+                    allowed_tools.clone(),
+                    tool_registry.clone(),
+                    progress_reporter.clone(),
+                )
+                .map(|client| (resolved, client))
+            })
+            .transpose()?;
+
+        if emit_output {
+            eprintln!(
+                "  \x1b[2m[router]\x1b[0m default={} simple={} complex={} ceiling={}",
+                default_model,
+                simple.as_ref().map_or("-", |(m, _)| m.as_str()),
+                complex.as_ref().map_or("-", |(m, _)| m.as_str()),
+                router_cfg
+                    .cost_ceiling_cents
+                    .map_or_else(|| "none".to_string(), |c| format!("${:.2}", c as f64 / 100.0)),
+            );
+        }
+
+        CliApiClient::Routed(runtime::ModelRouter::new(
+            default_model,
+            default_client,
+            simple,
+            complex,
+            router_cfg.clone(),
+        ))
+    } else {
+        CliApiClient::Direct(AnthropicRuntimeClient::new(
             session_id,
             model,
             enable_tools,
@@ -3995,16 +4307,35 @@ fn build_runtime_with_plugin_state(
             allowed_tools.clone(),
             tool_registry.clone(),
             progress_reporter,
-        )?,
+        )?)
+    };
+
+    // Build intelligence context from past sessions
+    let intelligence_contexts = if let Some(intel_cfg) = feature_config.intelligence() {
+        if intel_cfg.enabled {
+            load_intelligence_contexts(intel_cfg, &session)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut runtime = ConversationRuntime::new_with_features(
+        session,
+        api_client,
         CliToolExecutor::new(allowed_tools.clone(), emit_output, tool_registry),
         policy,
         system_prompt,
         &feature_config,
     );
+    if !intelligence_contexts.is_empty() {
+        runtime = runtime.with_intelligence_context(intelligence_contexts);
+    }
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, plugin_registry))
+    Ok(BuiltRuntime::new(runtime, plugin_registry, router_active))
 }
 
 struct CliHookProgressReporter;

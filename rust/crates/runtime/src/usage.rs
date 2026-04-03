@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::session::Session;
 
 const DEFAULT_INPUT_COST_PER_MILLION: f64 = 15.0;
@@ -164,6 +166,7 @@ pub struct UsageTracker {
     latest_turn: TokenUsage,
     cumulative: TokenUsage,
     turns: u32,
+    per_model: BTreeMap<String, TokenUsage>,
 }
 
 impl UsageTracker {
@@ -205,6 +208,34 @@ impl UsageTracker {
     #[must_use]
     pub fn turns(&self) -> u32 {
         self.turns
+    }
+
+    /// Record usage attributed to a specific model.
+    pub fn record_for_model(&mut self, model: &str, usage: TokenUsage) {
+        self.record(usage);
+        let entry = self.per_model.entry(model.to_string()).or_default();
+        entry.input_tokens += usage.input_tokens;
+        entry.output_tokens += usage.output_tokens;
+        entry.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+        entry.cache_read_input_tokens += usage.cache_read_input_tokens;
+    }
+
+    /// Returns per-model usage breakdown.
+    #[must_use]
+    pub fn per_model_usage(&self) -> &BTreeMap<String, TokenUsage> {
+        &self.per_model
+    }
+
+    /// Compute cumulative cost across all tracked models in USD.
+    #[must_use]
+    pub fn cumulative_cost_usd(&self) -> f64 {
+        let mut total = 0.0;
+        for (model, usage) in &self.per_model {
+            let pricing = pricing_for_model(model)
+                .unwrap_or_else(ModelPricing::default_sonnet_tier);
+            total += usage.estimate_cost_usd_with_pricing(pricing).total_cost_usd();
+        }
+        total
     }
 }
 

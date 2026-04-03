@@ -54,6 +54,38 @@ pub struct RuntimeFeatureConfig {
     permission_mode: Option<ResolvedPermissionMode>,
     permission_rules: RuntimePermissionRuleConfig,
     sandbox: SandboxConfig,
+    router: Option<RouterConfig>,
+    intelligence: Option<IntelligenceConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterConfig {
+    pub default_model: String,
+    pub complex_model: Option<String>,
+    pub simple_model: Option<String>,
+    pub cost_ceiling_cents: Option<u64>,
+    pub rules: Vec<RoutingRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingRule {
+    pub condition: RoutingCondition,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingCondition {
+    ToolCountAbove(usize),
+    MessageCountAbove(usize),
+    ExtendedThinking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelligenceConfig {
+    pub enabled: bool,
+    pub max_retrieved_contexts: usize,
+    pub relevance_threshold_pct: u32,
+    pub index_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -260,6 +292,8 @@ impl ConfigLoader {
             permission_mode: parse_optional_permission_mode(&merged_value)?,
             permission_rules: parse_optional_permission_rules(&merged_value)?,
             sandbox: parse_optional_sandbox_config(&merged_value)?,
+            router: parse_optional_router_config(&merged_value)?,
+            intelligence: parse_optional_intelligence_config(&merged_value)?,
         };
 
         Ok(RuntimeConfig {
@@ -344,6 +378,16 @@ impl RuntimeConfig {
     pub fn sandbox(&self) -> &SandboxConfig {
         &self.feature_config.sandbox
     }
+
+    #[must_use]
+    pub fn router(&self) -> Option<&RouterConfig> {
+        self.feature_config.router.as_ref()
+    }
+
+    #[must_use]
+    pub fn intelligence(&self) -> Option<&IntelligenceConfig> {
+        self.feature_config.intelligence.as_ref()
+    }
 }
 
 impl RuntimeFeatureConfig {
@@ -397,6 +441,16 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn sandbox(&self) -> &SandboxConfig {
         &self.sandbox
+    }
+
+    #[must_use]
+    pub fn router(&self) -> Option<&RouterConfig> {
+        self.router.as_ref()
+    }
+
+    #[must_use]
+    pub fn intelligence(&self) -> Option<&IntelligenceConfig> {
+        self.intelligence.as_ref()
     }
 }
 
@@ -1039,6 +1093,108 @@ fn push_unique(target: &mut Vec<String>, value: String) {
     if !target.iter().any(|existing| existing == &value) {
         target.push(value);
     }
+}
+
+fn optional_i64(
+    object: &BTreeMap<String, JsonValue>,
+    key: &str,
+    _context: &str,
+) -> Result<Option<i64>, ConfigError> {
+    match object.get(key) {
+        Some(JsonValue::Number(n)) => Ok(Some(*n)),
+        None => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+fn parse_optional_router_config(root: &JsonValue) -> Result<Option<RouterConfig>, ConfigError> {
+    let Some(object) = root.as_object() else {
+        return Ok(None);
+    };
+    let Some(router_value) = object.get("router") else {
+        return Ok(None);
+    };
+    let router = expect_object(router_value, "merged settings.router")?;
+    let default_model = optional_string(router, "default", "merged settings.router")?
+        .unwrap_or("sonnet")
+        .to_string();
+    let complex_model =
+        optional_string(router, "complex", "merged settings.router")?.map(str::to_string);
+    let simple_model =
+        optional_string(router, "simple", "merged settings.router")?.map(str::to_string);
+    let cost_ceiling_cents = optional_i64(router, "costCeilingCents", "merged settings.router")?
+        .map(|v| v as u64);
+
+    let mut rules = Vec::new();
+    if let Some(rules_value) = router.get("rules") {
+        if let Some(rules_array) = rules_value.as_array() {
+            for rule_value in rules_array {
+                let rule_obj = expect_object(rule_value, "merged settings.router.rules[]")?;
+                let condition_str =
+                    expect_string(rule_obj, "condition", "merged settings.router.rules[]")?;
+                let model =
+                    expect_string(rule_obj, "model", "merged settings.router.rules[]")?.to_string();
+                let condition = match condition_str {
+                    s if s.starts_with("toolCountAbove:") => {
+                        let n: usize = s
+                            .strip_prefix("toolCountAbove:")
+                            .unwrap_or("5")
+                            .parse()
+                            .unwrap_or(5);
+                        RoutingCondition::ToolCountAbove(n)
+                    }
+                    s if s.starts_with("messageCountAbove:") => {
+                        let n: usize = s
+                            .strip_prefix("messageCountAbove:")
+                            .unwrap_or("20")
+                            .parse()
+                            .unwrap_or(20);
+                        RoutingCondition::MessageCountAbove(n)
+                    }
+                    "extendedThinking" => RoutingCondition::ExtendedThinking,
+                    _ => continue,
+                };
+                rules.push(RoutingRule { condition, model });
+            }
+        }
+    }
+
+    Ok(Some(RouterConfig {
+        default_model,
+        complex_model,
+        simple_model,
+        cost_ceiling_cents,
+        rules,
+    }))
+}
+
+fn parse_optional_intelligence_config(
+    root: &JsonValue,
+) -> Result<Option<IntelligenceConfig>, ConfigError> {
+    let Some(object) = root.as_object() else {
+        return Ok(None);
+    };
+    let Some(intel_value) = object.get("intelligence") else {
+        return Ok(None);
+    };
+    let intel = expect_object(intel_value, "merged settings.intelligence")?;
+    let enabled = optional_bool(intel, "enabled", "merged settings.intelligence")?.unwrap_or(false);
+    let max_retrieved_contexts =
+        optional_i64(intel, "maxRetrievedContexts", "merged settings.intelligence")?
+            .map(|v| v as usize)
+            .unwrap_or(3);
+    let relevance_threshold_pct =
+        optional_i64(intel, "relevanceThresholdPct", "merged settings.intelligence")?
+            .map(|v| v as u32)
+            .unwrap_or(30);
+    let index_dir =
+        optional_string(intel, "indexDir", "merged settings.intelligence")?.map(PathBuf::from);
+    Ok(Some(IntelligenceConfig {
+        enabled,
+        max_retrieved_contexts,
+        relevance_threshold_pct,
+        index_dir,
+    }))
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
 mod hooks;
+pub mod marketplace;
+#[cfg(feature = "wasm")]
+pub mod wasm_runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
@@ -26,6 +29,7 @@ pub enum PluginKind {
     Builtin,
     Bundled,
     External,
+    Wasm,
 }
 
 impl Display for PluginKind {
@@ -34,9 +38,12 @@ impl Display for PluginKind {
             Self::Builtin => write!(f, "builtin"),
             Self::Bundled => write!(f, "bundled"),
             Self::External => write!(f, "external"),
+            Self::Wasm => write!(f, "wasm"),
         }
     }
 }
+
+const WASM_MARKETPLACE: &str = "wasm";
 
 impl PluginKind {
     #[must_use]
@@ -45,8 +52,28 @@ impl PluginKind {
             Self::Builtin => BUILTIN_MARKETPLACE,
             Self::Bundled => BUNDLED_MARKETPLACE,
             Self::External => EXTERNAL_MARKETPLACE,
+            Self::Wasm => WASM_MARKETPLACE,
         }
     }
+}
+
+/// Runtime environment for a plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginRuntime {
+    Subprocess,
+    Wasm,
+}
+
+/// Capabilities that can be granted to a WASM plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WasmCapability {
+    FsRead,
+    FsWrite,
+    NetHttp,
+    NetHttps,
+    EnvRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +153,12 @@ pub struct PluginManifest {
     pub tools: Vec<PluginToolManifest>,
     #[serde(default)]
     pub commands: Vec<PluginCommandManifest>,
+    #[serde(default)]
+    pub runtime: Option<PluginRuntime>,
+    #[serde(rename = "wasmModule", default)]
+    pub wasm_module: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<WasmCapability>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -235,6 +268,12 @@ struct RawPluginManifest {
     pub tools: Vec<RawPluginToolManifest>,
     #[serde(default)]
     pub commands: Vec<PluginCommandManifest>,
+    #[serde(default)]
+    pub runtime: Option<PluginRuntime>,
+    #[serde(rename = "wasmModule", default)]
+    pub wasm_module: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<WasmCapability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +393,7 @@ fn default_tool_permission_label() -> String {
 pub enum PluginInstallSource {
     LocalPath { path: PathBuf },
     GitUrl { url: String },
+    Marketplace { name: String, version: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +444,17 @@ pub struct ExternalPlugin {
     tools: Vec<PluginTool>,
 }
 
+/// A WASM-sandboxed plugin that executes tools inside a WebAssembly runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmPlugin {
+    metadata: PluginMetadata,
+    hooks: PluginHooks,
+    lifecycle: PluginLifecycle,
+    tools: Vec<PluginTool>,
+    wasm_module_path: PathBuf,
+    capabilities: Vec<WasmCapability>,
+}
+
 pub trait Plugin {
     fn metadata(&self) -> &PluginMetadata;
     fn hooks(&self) -> &PluginHooks;
@@ -419,6 +470,7 @@ pub enum PluginDefinition {
     Builtin(BuiltinPlugin),
     Bundled(BundledPlugin),
     External(ExternalPlugin),
+    Wasm(WasmPlugin),
 }
 
 impl Plugin for BuiltinPlugin {
@@ -535,12 +587,65 @@ impl Plugin for ExternalPlugin {
     }
 }
 
+impl Plugin for WasmPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.metadata
+    }
+
+    fn hooks(&self) -> &PluginHooks {
+        &self.hooks
+    }
+
+    fn lifecycle(&self) -> &PluginLifecycle {
+        &self.lifecycle
+    }
+
+    fn tools(&self) -> &[PluginTool] {
+        &self.tools
+    }
+
+    fn validate(&self) -> Result<(), PluginError> {
+        if !self.wasm_module_path.exists() {
+            return Err(PluginError::InvalidManifest(format!(
+                "WASM module not found: {}",
+                self.wasm_module_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn initialize(&self) -> Result<(), PluginError> {
+        // WASM plugins don't have lifecycle commands — initialization
+        // happens when the WASM module is first loaded.
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+impl WasmPlugin {
+    /// Returns the path to the WASM module file.
+    #[must_use]
+    pub fn wasm_module_path(&self) -> &Path {
+        &self.wasm_module_path
+    }
+
+    /// Returns the capabilities granted to this plugin.
+    #[must_use]
+    pub fn capabilities(&self) -> &[WasmCapability] {
+        &self.capabilities
+    }
+}
+
 impl Plugin for PluginDefinition {
     fn metadata(&self) -> &PluginMetadata {
         match self {
             Self::Builtin(plugin) => plugin.metadata(),
             Self::Bundled(plugin) => plugin.metadata(),
             Self::External(plugin) => plugin.metadata(),
+            Self::Wasm(plugin) => plugin.metadata(),
         }
     }
 
@@ -549,6 +654,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.hooks(),
             Self::Bundled(plugin) => plugin.hooks(),
             Self::External(plugin) => plugin.hooks(),
+            Self::Wasm(plugin) => plugin.hooks(),
         }
     }
 
@@ -557,6 +663,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.lifecycle(),
             Self::Bundled(plugin) => plugin.lifecycle(),
             Self::External(plugin) => plugin.lifecycle(),
+            Self::Wasm(plugin) => plugin.lifecycle(),
         }
     }
 
@@ -565,6 +672,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.tools(),
             Self::Bundled(plugin) => plugin.tools(),
             Self::External(plugin) => plugin.tools(),
+            Self::Wasm(plugin) => plugin.tools(),
         }
     }
 
@@ -573,6 +681,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.validate(),
             Self::Bundled(plugin) => plugin.validate(),
             Self::External(plugin) => plugin.validate(),
+            Self::Wasm(plugin) => plugin.validate(),
         }
     }
 
@@ -581,6 +690,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.initialize(),
             Self::Bundled(plugin) => plugin.initialize(),
             Self::External(plugin) => plugin.initialize(),
+            Self::Wasm(plugin) => plugin.initialize(),
         }
     }
 
@@ -589,6 +699,7 @@ impl Plugin for PluginDefinition {
             Self::Builtin(plugin) => plugin.shutdown(),
             Self::Bundled(plugin) => plugin.shutdown(),
             Self::External(plugin) => plugin.shutdown(),
+            Self::Wasm(plugin) => plugin.shutdown(),
         }
     }
 }
@@ -1439,7 +1550,7 @@ impl PluginManager {
             .get(&metadata.id)
             .copied()
             .unwrap_or(match metadata.kind {
-                PluginKind::External => false,
+                PluginKind::External | PluginKind::Wasm => false,
                 PluginKind::Builtin | PluginKind::Bundled => metadata.default_enabled,
             })
     }
@@ -1572,6 +1683,18 @@ fn load_plugin_definition(
             lifecycle,
             tools,
         }),
+        PluginKind::Wasm => {
+            let wasm_module_path = root
+                .join(manifest.wasm_module.as_deref().unwrap_or("plugin.wasm"));
+            PluginDefinition::Wasm(WasmPlugin {
+                metadata,
+                hooks,
+                lifecycle,
+                tools,
+                wasm_module_path,
+                capabilities: manifest.capabilities.clone(),
+            })
+        }
     })
 }
 
@@ -1664,6 +1787,9 @@ fn build_plugin_manifest(
         lifecycle: raw.lifecycle,
         tools,
         commands,
+        runtime: raw.runtime,
+        wasm_module: raw.wasm_module,
+        capabilities: raw.capabilities,
     })
 }
 
@@ -2092,6 +2218,11 @@ fn materialize_source(
     fs::create_dir_all(temp_root)?;
     match source {
         PluginInstallSource::LocalPath { path } => Ok(path.clone()),
+        PluginInstallSource::Marketplace { name, .. } => {
+            Err(PluginError::CommandFailed(format!(
+                "marketplace install for '{name}' not yet wired to materialize_source"
+            )))
+        }
         PluginInstallSource::GitUrl { url } => {
             let destination = temp_root.join(format!("plugin-{}", unix_time_ms()));
             let output = Command::new("git")
@@ -2148,6 +2279,9 @@ fn describe_install_source(source: &PluginInstallSource) -> String {
     match source {
         PluginInstallSource::LocalPath { path } => path.display().to_string(),
         PluginInstallSource::GitUrl { url } => url.clone(),
+        PluginInstallSource::Marketplace { name, version } => {
+            format!("marketplace:{name}@{version}")
+        }
     }
 }
 

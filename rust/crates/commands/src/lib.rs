@@ -72,6 +72,20 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         resume_supported: true,
     },
     SlashCommandSpec {
+        name: "router",
+        aliases: &[],
+        summary: "Show model routing status and per-model cost",
+        argument_hint: None,
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "intelligence",
+        aliases: &["intel"],
+        summary: "Show session intelligence index status",
+        argument_hint: None,
+        resume_supported: true,
+    },
+    SlashCommandSpec {
         name: "compact",
         aliases: &[],
         summary: "Compact local session history",
@@ -1046,6 +1060,8 @@ pub enum SlashCommand {
     Help,
     Status,
     Sandbox,
+    Router,
+    Intelligence,
     Compact,
     Bughunter {
         scope: Option<String>,
@@ -1243,6 +1259,14 @@ pub fn validate_slash_command_input(
         "sandbox" => {
             validate_no_args(command, &args)?;
             SlashCommand::Sandbox
+        }
+        "router" => {
+            validate_no_args(command, &args)?;
+            SlashCommand::Router
+        }
+        "intelligence" | "intel" => {
+            validate_no_args(command, &args)?;
+            SlashCommand::Intelligence
         }
         "compact" => {
             validate_no_args(command, &args)?;
@@ -3254,6 +3278,8 @@ pub fn handle_slash_command(
         | SlashCommand::Tag { .. }
         | SlashCommand::OutputStyle { .. }
         | SlashCommand::AddDir { .. }
+        | SlashCommand::Router
+        | SlashCommand::Intelligence
         | SlashCommand::Unknown(_) => None,
     }
 }
@@ -3685,8 +3711,8 @@ mod tests {
         assert!(help.contains("aliases: /plugins, /marketplace"));
         assert!(help.contains("/agents [list|help]"));
         assert!(help.contains("/skills [list|install <path>|help]"));
-        assert_eq!(slash_command_specs().len(), 141);
-        assert!(resume_supported_slash_commands().len() >= 39);
+        assert_eq!(slash_command_specs().len(), 143);
+        assert!(resume_supported_slash_commands().len() >= 41);
     }
 
     #[test]
